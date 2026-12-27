@@ -76,6 +76,24 @@ describe('mergeDeviceDocuments', () => {
 
     expect(deleted).toEqual({ tasks: ['1'] });
   });
+
+  it('hands completeItem the winner and the other live copies, newest first, for records with more than one copy', () => {
+    const calls = [];
+    const doc = (device, tasks) => ({ version: 1, device, profile: {}, collections: { tasks } });
+    const docs = [
+      doc('a', { 1: { item: { id: 1, v: 'oldest' }, at: 1 }, 2: { item: { id: 2 }, at: 1 }, 3: { item: { id: 3 }, at: 1 } }),
+      doc('b', { 1: { item: { id: 1, v: 'winner' }, at: 9 }, 3: { item: null, at: 2 } }),
+      doc('c', { 1: { item: { id: 1, v: 'middle' }, at: 5 } }),
+      doc('d', { 1: { item: null, at: 7 } }),
+    ];
+    const merged = mergeDeviceDocuments(docs, (collection, item, older) => {
+      calls.push([collection, item.v, older.map((copy) => copy.v)]);
+      return { ...item, filled: older[0].v };
+    });
+    expect(calls).toEqual([['tasks', 'winner', ['middle', 'oldest']]]);
+    expect(merged.collections.tasks).toEqual([{ id: 1, v: 'winner', filled: 'middle' }, { id: 2 }]);
+    expect(merged.deleted.tasks).toEqual(['3']);
+  });
 });
 
 describe('nextStamp', () => {

@@ -80,6 +80,9 @@ Every rule below is a bug KanDOne hit on a real phone. Rules 1-12 each have a te
    ```
 
    On sign-out, clear your local data and call `pending.clearLocalSyncState(["tasks"])`. The kit cannot clear your storage for you, so this step stays in the app.
+   An app whose data has more to it than records can also use:
+   - **Attachments** (pictures and other large values): set `attachmentPrefix`, then `putAttachment`, `listAttachments`, `getAttachment` and `removeAttachment`. Each is its own file, so editing a record never uploads it again.
+   - **`flush()`** when the page is being hidden, to send queued writes at once.
 9. **Android shell (rule 13).** Skip service-worker registration and hide the install button inside the app:
 
    ```ts
@@ -90,6 +93,14 @@ Every rule below is a bug KanDOne hit on a real phone. Rules 1-12 each have a te
    Then run `capacitor-template/scripts/setup.sh` (see `capacitor-template/README.md`).
 10. **CSP.** If the app sets a Content-Security-Policy, mirror KanDOne's working policy (`index.html`): `script-src` needs `https://apis.google.com https://accounts.google.com https://www.gstatic.com https://www.google.com https://www.googleapis.com`; `connect-src` needs `https://*.googleapis.com https://oauth2.googleapis.com https://www.googleapis.com`; `frame-src` needs `https://accounts.google.com https://www.google.com`. Google's script loads from `accounts.google.com/gsi/client`, and the engine calls the Drive, userinfo, tokeninfo and revoke endpoints.
 11. **Tests.** Inject fakes: `createDriveSync` takes `fetchImpl`, `loadGis`, `storage`, `tabStorage`, `now`, `newDeviceId`, `withLock`, `sleep`, `random` and `isOnline`. `packages/drive-sync/src/engine.test.ts` has a fake Drive, fake GIS and fake native auth to copy.
+
+## Adopting the kit in an app that already syncs
+
+Devices that still run the old version keep reading and writing the same Drive folder, so the files must stay readable to them.
+
+- **Keep the prefix, storage keys and lock name** the app already uses. Otherwise every device starts a new file and signs in again.
+- **`codec`** translates between the app's existing file shape and the kit's. Without it, neither side sees the other's records.
+- **`completeItem`** puts back fields that an older version drops when it saves a record. It gets the newest copy and the older ones, newest first. With it set, idle files are never cleaned up, because a superseded copy may be the only one with that field.
 
 ## Android shell
 
