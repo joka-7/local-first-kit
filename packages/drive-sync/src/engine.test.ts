@@ -140,7 +140,7 @@ const signedIn = () => memoryStorage({ [SESSION_KEY]: validSession() });
 function build({
   google = fakeGoogle(), gis = fakeGis(), storage = memoryStorage(), clientId = 'client-id',
   withLock = (task) => task(), persistDeviceId, deviceIds = ['this', 'next'], tabStorage = memoryStorage(),
-  nativeAuth = null, isOnline = () => true,
+  nativeAuth = null, isOnline = () => true, options = {},
 } = {}) {
   const ids = [...deviceIds];
   const sleeps = [];
@@ -161,6 +161,7 @@ function build({
     isOnline,
     sleep: async (ms) => { sleeps.push(ms); },
     random: () => 0.5,
+    ...options,
   });
   return { sync, google, gis, storage, sleeps };
 }
@@ -1177,6 +1178,33 @@ describe('createDriveSync', () => {
       await expect(queued).rejects.toMatchObject({ code: 'signed-out' });
     });
 
+    it('takes the attachments along, and counts a file that is already gone as deleted', async () => {
+      const google = fakeGoogle({ files: { a: deviceFile('this'), p: { name: 'kandone-photo-1.txt', body: 'x' } } });
+      const { sync } = build({ google, storage: signedIn(), options: { attachmentPrefix: 'kandone-photo-' } });
+      const inner = google.fetchImpl.getMockImplementation();
+      google.fetchImpl.mockImplementation((url, init) => {
+        if (init?.method === 'DELETE' && url.endsWith('/a')) delete google.state.files.a;
+        return inner(url, init);
+      });
+
+      await sync.deleteAllSyncedData();
+
+      expect(google.state.files).toEqual({});
+    });
+
+    it('stays signed in when Drive refuses a delete, so it can be tried again', async () => {
+      const google = fakeGoogle({ files: { a: deviceFile('this'), b: deviceFile('other') } });
+      const { sync, storage } = build({ google, storage: signedIn() });
+      const inner = google.fetchImpl.getMockImplementation();
+      google.fetchImpl.mockImplementation((url, init) => (init?.method === 'DELETE' && url.endsWith('/a')
+        ? Promise.resolve({ ok: false, status: 403, json: async () => ({}), headers: { get: () => null } }) : inner(url, init)));
+
+      await expect(sync.deleteAllSyncedData()).rejects.toMatchObject({ status: 403 });
+
+      expect(storage.getItem(SESSION_KEY)).not.toBeNull();
+      expect(google.state.revoked).toBeUndefined();
+    });
+
     it('deletes nothing when Google cannot be reached to revoke access afterwards', async () => {
       const google = fakeGoogle({ files: { a: deviceFile('this') } });
       const failingLoad = createDriveSync({ ...IDENTITY,
@@ -1205,4 +1233,113 @@ describe('createDriveSync', () => {
     });
   });
 
+  describe('an app that already has data in Drive', () => {
+    // The shape an app wrote before it adopted the kit: one unnamed collection.
+    const codec = {
+      decode: ({ records, ...rest }) => ({ ...rest, collections: { notes: records } }),
+      encode: ({ version, device, collections }) => ({ version, device, records: collections.notes ?? {} }),
+    };
+    const old = (device, records) => ({ name: `kandone-${device}.json`, body: JSON.stringify({ version: 1, device, records }) });
+
+    it('reads and writes the files in the shape its older versions understand', async () => {
+      const google = fakeGoogle({ files: { a: old('other', { 1: { item: { id: 1 }, at: 1 } }), b: old('this', { 2: { item: { id: 2 }, at: 1 } }) } });
+      const { sync } = build({ google, storage: signedIn(), options: { codec } });
+
+      expect((await sync.pullCollection('notes')).items).toEqual([{ id: 1 }, { id: 2 }]);
+      const write = sync.upsert('notes', { id: 3 });
+      await settle();
+      await write;
+
+      expect(google.stored('b')).toEqual({
+        version: 1, device: 'this', records: { 2: { item: { id: 2 }, at: 1 }, 3: { item: { id: 3 }, at: expect.any(Number) } },
+      });
+    });
+
+    it.each([['not JSON', 'nope'], ['a list', '[]'], ['null', 'null'], ['a newer version', '{"version":2,"device":"x"}']])('skips a file that is %s', async (_, body) => {
+      const google = fakeGoogle({ files: { a: old('other', { 1: { item: { id: 1 }, at: 1 } }), bad: { name: 'kandone-bad.json', body } } });
+      const { sync } = build({ google, storage: signedIn(), options: { codec } });
+
+      expect((await sync.pullCollection('notes')).items).toEqual([{ id: 1 }]);
+    });
+  });
+
+  describe('completeItem', () => {
+    it('restores a field an older version dropped, and keeps the idle file that still has it', async () => {
+      const idle = new Date(NOW - STALE_DEVICE_FILE_MS - 1000).toISOString();
+      const google = fakeGoogle({
+        files: {
+          a: { ...deviceFile('gone', { tasks: { 1: { item: { id: 1, title: 'old', price: 5 }, at: 1 } } }), modifiedTime: idle },
+          b: deviceFile('other', { tasks: { 1: { item: { id: 1, title: 'new' }, at: 2 } } }),
+        },
+      });
+      const completeItem = (_, item, older) => ({ price: older.find((copy) => copy.price)?.price, ...item });
+      const { sync } = build({ google, storage: signedIn(), options: { completeItem } });
+
+      expect((await sync.pullCollection('tasks')).items).toEqual([{ id: 1, title: 'new', price: 5 }]);
+      expect(google.state.deleted).toEqual([]);
+    });
+  });
+
+  describe('attachments', () => {
+    const options = { attachmentPrefix: 'kandone-photo-' };
+
+    it('keeps each one in its own file, apart from the records', async () => {
+      const { sync, google } = build({ storage: signedIn(), options });
+
+      await sync.putAttachment('p1', 'data:image/jpeg;base64,AAAA');
+      const [file] = (await sync.listAttachments()).get('p1');
+
+      expect(await sync.getAttachment(file.fileId)).toBe('data:image/jpeg;base64,AAAA');
+      expect(file.modifiedAt).toBeGreaterThan(0);
+      expect(await sync.pullCollection('tasks')).toBeNull();
+      await sync.removeAttachment(file.fileId);
+      await sync.removeAttachment(file.fileId);
+      expect(google.state.files).toEqual({});
+    });
+
+    it('lists both files when an upload was repeated', async () => {
+      const { sync } = build({ storage: signedIn(), options });
+      await sync.putAttachment('p1', 'x');
+      await sync.putAttachment('p1', 'x');
+      expect((await sync.listAttachments()).get('p1')).toHaveLength(2);
+    });
+
+    it('rejects an unsafe id, an unsafe prefix, and use without a prefix', async () => {
+      const { sync } = build({ storage: signedIn(), options });
+      await expect(sync.putAttachment("a'b", 'x')).rejects.toMatchObject({ code: 'invalid-id' });
+      expect(() => build({ options: { attachmentPrefix: '' } })).toThrow('attachmentPrefix');
+      await expect(build({ storage: signedIn() }).sync.listAttachments()).rejects.toMatchObject({ code: 'invalid-config' });
+    });
+  });
+
+  describe('flush', () => {
+    it('sends queued writes without waiting for the delay, once', async () => {
+      const { sync, google } = build({ storage: signedIn() });
+      const write = sync.upsert('tasks', { id: 1 });
+
+      await sync.flush();
+      await write;
+      await settle();
+
+      expect(Object.keys(google.state.files)).toHaveLength(1);
+      expect(google.state.patched).toEqual([]);
+    });
+
+    it('settles when there is nothing to send', async () => {
+      await expect(build({ storage: signedIn() }).sync.flush()).resolves.toBeUndefined();
+    });
+  });
+
+  describe('preloadSignIn', () => {
+    it('tries Google\'s script again after it failed, and never throws', async () => {
+      const loadGis = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(fakeGis());
+      const { sync } = build({ options: { loadGis } });
+
+      await sync.preloadSignIn();
+      await sync.preloadSignIn();
+      await sync.preloadSignIn();
+
+      expect(loadGis).toHaveBeenCalledTimes(2);
+    });
+  });
 });

@@ -122,11 +122,24 @@ export function nextStamp(now: number, latestSeen: number): number {
 }
 
 /**
+ * Fills in what the winning copy of a record is missing. `olderCopies` are the
+ * other devices' live copies, newest first; return the record to show.
+ *
+ * For a record edited on a device still running an older version of the app,
+ * which drops the fields it doesn't know: they can be put back from the newest
+ * copy that has them.
+ */
+export type CompleteItem = (collection: string, item: JsonRecord, olderCopies: JsonRecord[]) => JsonRecord;
+
+/** Newest first, by the merge's own rule. */
+const byNewest = <T extends { at: number }>(a: Stamped<T>, b: Stamped<T>): number => (newer(a, b) === a ? -1 : 1);
+
+/**
  * Merge every device's file into one view. `collections` holds the live
  * records; `deleted` holds the ids whose newest entry is a delete, so a
  * device still holding an old local copy can drop it instead of re-uploading it.
  */
-export function mergeDeviceDocuments(documents: DeviceDocument[]): MergedView {
+export function mergeDeviceDocuments(documents: DeviceDocument[], completeItem?: CompleteItem): MergedView {
   const profile: Record<string, Stamped<ProfileEntry>> = {};
   const collections: Record<string, Record<string, Stamped<RecordEntry>>> = {};
   for (const doc of documents) {
@@ -140,6 +153,17 @@ export function mergeDeviceDocuments(documents: DeviceDocument[]): MergedView {
       }
     }
   }
+  const complete = (name: string, id: string, winner: Stamped<RecordEntry>): JsonRecord => {
+    const item = winner.item as JsonRecord;
+    if (!completeItem) return item;
+    const older = documents
+      .flatMap((doc) => {
+        const entry = doc.collections[name]?.[id];
+        return entry?.item && entry.item !== item ? [{ ...entry, device: doc.device }] : [];
+      })
+      .sort(byNewest);
+    return older.length ? completeItem(name, item, older.map((entry) => entry.item as JsonRecord)) : item;
+  };
   const pick = (keepDeleted: boolean) => Object.entries(collections).map(([name, items]) => [
     name,
     Object.entries(items).filter(([, entry]) => (entry.item === null) === keepDeleted),
@@ -147,7 +171,7 @@ export function mergeDeviceDocuments(documents: DeviceDocument[]): MergedView {
   return {
     profile: Object.fromEntries(Object.entries(profile).map(([field, entry]) => [field, entry.value])),
     collections: Object.fromEntries(pick(false).map(([name, entries]) => [
-      name, entries.map(([, entry]) => entry.item as JsonRecord),
+      name, entries.map(([id, entry]) => complete(name, id, entry)),
     ])),
     deleted: Object.fromEntries(pick(true).map(([name, entries]) => [
       name, entries.map(([id]) => id),

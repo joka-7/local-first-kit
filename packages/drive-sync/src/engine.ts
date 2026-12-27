@@ -2,7 +2,7 @@ import { DriveSyncError, isPermanentlyUnreadable, offlineError } from "./errors.
 import {
   applyOperations, emptyDocument, findCompactableFiles, isPlainObject, latestStamp, mergeDeviceDocuments,
   nextStamp, parseDeviceDocument, parsingDroppedData,
-  type DeviceDocument, type DeviceFileEntry, type JsonRecord, type MergedView, type Operation,
+  type CompleteItem, type DeviceDocument, type DeviceFileEntry, type JsonRecord, type MergedView, type Operation,
 } from "./document.js";
 import { browserStorage, readJson, writeJson, type KeyValueStorage } from "./storage.js";
 
@@ -61,6 +61,21 @@ interface Session {
 
 interface QueuedWrite { op: Operation; resolve: () => void; reject: (err: unknown) => void }
 
+/**
+ * Translates between this kit's device file and the JSON an app already keeps
+ * in its users' Drive, so adopting the kit doesn't strand devices that still
+ * run the older version. `decode` gets any JSON object and returns the kit's
+ * form; fields it leaves in place that the kit doesn't know mark the file as
+ * not safe to clean up.
+ */
+export interface DocumentCodec {
+  decode(raw: JsonRecord): JsonRecord;
+  encode(document: DeviceDocument): JsonRecord;
+}
+
+/** One uploaded copy of an attachment. */
+export interface AttachmentFile { fileId: string; modifiedAt: number }
+
 interface GoogleGlobal {
   accounts: {
     oauth2: {
@@ -88,6 +103,16 @@ export interface DriveSyncOptions {
   /** Called once a write to `collection` has landed in Drive, so pending tracking can release those ids. */
   onWritesLanded?: (collection: string, ids: string[]) => void;
   nativeAuth?: NativeAuth | null;
+  /** Only for an app whose users already have device files in another shape. */
+  codec?: DocumentCodec;
+  /**
+   * Fills in fields an older version of the app dropped, from other devices'
+   * copies. Idle files are then never removed: a superseded copy may be the
+   * only one that still has a field.
+   */
+  completeItem?: CompleteItem;
+  /** Attachments (see `putAttachment`) are named `${attachmentPrefix}<id>.txt`; without it they are off. */
+  attachmentPrefix?: string;
   /** Resolves to the `google` global; defaults to loading Google's script. */
   loadGis?: () => Promise<GoogleGlobal>;
   storage?: KeyValueStorage | null;
@@ -151,6 +176,8 @@ async function settleWithConcurrency<T, R>(
   return results;
 }
 
+const ATTACHMENT_SUFFIX = ".txt";
+
 /** Safe inside a single-quoted Drive query and a file name. */
 const SAFE_NAME_PART = /^[A-Za-z0-9_-]+$/;
 
@@ -183,6 +210,9 @@ export function createDriveSync({
   persistDeviceId = hasWebLocks(),
   flushDelayMs = DEFAULT_FLUSH_DELAY_MS,
   nativeAuth = null,
+  codec,
+  completeItem,
+  attachmentPrefix,
   sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
   random = Math.random,
   isOnline = () => globalThis.navigator?.onLine !== false,
@@ -190,6 +220,9 @@ export function createDriveSync({
   // Both end up inside Drive `q=` strings, so reject anything that could break or widen the query.
   if (!SAFE_NAME_PART.test(filePrefix)) {
     throw new DriveSyncError("filePrefix must be letters, digits, '_' or '-' only, and not empty.", { code: "invalid-config" });
+  }
+  if (attachmentPrefix !== undefined && !SAFE_NAME_PART.test(attachmentPrefix)) {
+    throw new DriveSyncError("attachmentPrefix must be letters, digits, '_' or '-' only, and not empty.", { code: "invalid-config" });
   }
   let session = readJson<Session>(storage, storageKeys.session);
   let gis: GoogleGlobal | null = null;
@@ -487,6 +520,7 @@ export function createDriveSync({
     } catch {
       throw new DriveSyncError("Drive sync file is not valid JSON.", { code: "corrupt-file" });
     }
+    if (codec && isPlainObject(raw)) raw = codec.decode(raw);
     const document = parseDeviceDocument(raw);
     if (parsingDroppedData(raw as JsonRecord, document)) lossyFileIds.add(id);
     else lossyFileIds.delete(id);
@@ -509,6 +543,7 @@ export function createDriveSync({
    * the pull read it. A 404 means another device removed it first.
    */
   async function deleteIdleFiles(readable: DeviceFileEntry[]): Promise<void> {
+    if (completeItem) return;
     const started = now();
     // A clock that moved backwards must not block the check until it catches up.
     if (lastCompactionAt !== null && started >= lastCompactionAt
@@ -555,7 +590,7 @@ export function createDriveSync({
     });
     const documents = readable.map((entry) => entry.document);
     latestSeenAt = Math.max(latestSeenAt, ...documents.map(latestStamp));
-    const merged = mergeDeviceDocuments(documents);
+    const merged = mergeDeviceDocuments(documents, completeItem);
     await deleteIdleFiles(readable);
     return merged;
   }
@@ -590,8 +625,25 @@ export function createDriveSync({
     }
   }
 
+  /** Create one file in the hidden folder and return its id. */
+  async function createFile(name: string, type: string, body: string): Promise<string> {
+    const boundary = `local-first-kit-${now()}`;
+    const metadata = JSON.stringify({ name, parents: ["appDataFolder"] });
+    const multipart = [
+      `--${boundary}`, "Content-Type: application/json; charset=UTF-8", "", metadata,
+      `--${boundary}`, `Content-Type: ${type}`, "", body,
+      `--${boundary}--`, "",
+    ].join("\r\n");
+    const res = await driveFetch(`${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`, {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body: multipart,
+    });
+    return (await res.json()).id;
+  }
+
   async function writeOwnDocument(document: DeviceDocument): Promise<void> {
-    const body = JSON.stringify(document);
+    const body = JSON.stringify(codec ? codec.encode(document) : document);
     writeEpoch += 1;
     if (ownFileId) {
       documentCache.delete(ownFileId);
@@ -603,19 +655,7 @@ export function createDriveSync({
       writeEpoch += 1;
       return;
     }
-    const boundary = `local-first-kit-${now()}`;
-    const metadata = JSON.stringify({ name: ownFileName(), parents: ["appDataFolder"] });
-    const multipart = [
-      `--${boundary}`, "Content-Type: application/json; charset=UTF-8", "", metadata,
-      `--${boundary}`, "Content-Type: application/json", "", body,
-      `--${boundary}--`, "",
-    ].join("\r\n");
-    const res = await driveFetch(`${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`, {
-      method: "POST",
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body: multipart,
-    });
-    ownFileId = (await res.json()).id;
+    ownFileId = await createFile(ownFileName(), "application/json", body);
     writeEpoch += 1;
   }
 
@@ -643,6 +683,31 @@ export function createDriveSync({
     flushTimer = setTimeout(() => {
       flushChain = flushChain.then(flush);
     }, flushDelayMs);
+  }
+
+  /** Send what is queued now instead of when the delay ends; settles once it has landed or failed. */
+  async function flushNow(): Promise<void> {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushChain = flushChain.then(flush);
+    }
+    await flushChain;
+  }
+
+  function requireAttachments(): string {
+    if (!attachmentPrefix) throw new DriveSyncError("Set attachmentPrefix to store attachments.", { code: "invalid-config" });
+    return attachmentPrefix;
+  }
+
+  /** Drive's `contains` matches loosely, so the name is checked again. */
+  const listAttachmentFiles = async (prefix: string): Promise<DriveFile[]> =>
+    (await listFiles(`name contains '${prefix}'`))
+      .filter((file) => file.name.startsWith(prefix) && file.name.endsWith(ATTACHMENT_SUFFIX));
+
+  /** Delete one file; one that is already gone counts as deleted. */
+  async function deleteFile(id: string): Promise<void> {
+    await driveFetch(`${DRIVE_API}/files/${encodeURIComponent(id)}`, { method: "DELETE" })
+      .catch((err: DriveSyncError) => { if (err.status !== 404) throw err; });
   }
 
   function enqueue(op: Operation): Promise<void> {
@@ -740,6 +805,11 @@ export function createDriveSync({
       return () => { listeners.delete(callback); };
     },
 
+    /** Load Google's script again after it failed (an offline start), so that a click can open the popup at once. */
+    async preloadSignIn(): Promise<void> {
+      if (isConfigured() && !nativeAuth) await ensureGis().catch(() => {});
+    },
+
     signInWithGoogle: signIn,
 
     async signOut(): Promise<void> {
@@ -748,7 +818,7 @@ export function createDriveSync({
     },
 
     /**
-     * Delete every sync file from the user's Drive and revoke this app's
+     * Delete every sync file and attachment from the user's Drive and revoke this app's
      * access, then sign out. Google must be reachable *before* anything is
      * deleted: losing the data but keeping the grant would be the worse half.
      * A device that is still signed in uploads its local copy again on its next
@@ -760,11 +830,13 @@ export function createDriveSync({
       await accessToken();
       dropQueuedWrites();
       await flushChain;
-      const files = await listDeviceFiles();
-      await Promise.all(files.map((file) => driveFetch(
-        `${DRIVE_API}/files/${encodeURIComponent(file.id)}`,
-        { method: "DELETE" },
-      )));
+      const files = [
+        ...await listDeviceFiles(),
+        ...(attachmentPrefix ? await listAttachmentFiles(attachmentPrefix) : []),
+      ];
+      const outcomes = await settleWithConcurrency(files, DOWNLOAD_CONCURRENCY, (file) => deleteFile(file.id));
+      const failed = outcomes.find((o) => o.status === "rejected");
+      if (failed) throw (failed as PromiseRejectedResult).reason;
       await revoke(session.accessToken!);
       endSession();
       await deviceSignOut();
@@ -802,6 +874,38 @@ export function createDriveSync({
       await Promise.all(items.map((item) => enqueue({ type: "upsert", collection, item })));
       releaseLandedIds(collection, items.map((item) => item.id));
     },
+
+    /** Send queued writes now, e.g. when the page is being hidden. Each write still reports its own outcome. */
+    flush: flushNow,
+
+    /**
+     * Attachments: large values, such as pictures as data URLs, each in a file
+     * of its own so that editing a record never uploads them again. They never
+     * change once written: use a new id for new content. A repeated upload can
+     * leave two copies, so an id lists all of its files.
+     */
+    async listAttachments(): Promise<Map<string, AttachmentFile[]>> {
+      const prefix = requireAttachments();
+      const found = new Map<string, AttachmentFile[]>();
+      for (const file of await listAttachmentFiles(prefix)) {
+        const id = file.name.slice(prefix.length, -ATTACHMENT_SUFFIX.length);
+        found.set(id, [...(found.get(id) ?? []), { fileId: file.id, modifiedAt: Date.parse(file.modifiedTime ?? "") || 0 }]);
+      }
+      return found;
+    },
+
+    async putAttachment(id: string, content: string): Promise<void> {
+      const prefix = requireAttachments();
+      if (!SAFE_NAME_PART.test(id)) throw new DriveSyncError("An attachment id must be letters, digits, '_' or '-' only.", { code: "invalid-id" });
+      await createFile(`${prefix}${id}${ATTACHMENT_SUFFIX}`, "text/plain", content);
+    },
+
+    async getAttachment(fileId: string): Promise<string> {
+      const res = await driveFetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`);
+      return res.text().catch((err) => { throw offlineError(err); });
+    },
+
+    removeAttachment: deleteFile,
   };
 }
 
